@@ -163,6 +163,21 @@ Confirm for each bundle:
 - The app and the Tunnel carry `keychain-access-groups` with the **specific** group (`TEAMID.group.com.airdash.ios`), not a `TEAMID.*` wildcard. The Widget never used the Keychain in this project so it shouldn't need it either.
 - `codesign --verify --deep --strict` exits `0` with "valid on disk" / "satisfies its Designated Requirement", this is the same check `installd` performs, so if it fails here it will fail on-device too.
 
+**Also run `codesign --verify --strict` on each extension individually**, not just `--deep --strict` on the app:
+
+```bash
+codesign --verify --strict -v Payload/AirDash.app/PlugIns/AirDashTunnel.appex
+codesign --verify --strict -v Payload/AirDash.app/PlugIns/AirDashWidget.appex
+```
+
+This catches a failure mode `--deep` on the app alone misses: if **Finder** has a window open on the working folder (or any parent of it) while you're signing, macOS tags files inside it with `com.apple.FinderInfo` extended attributes. `codesign --strict` rejects that outright with "resource fork, Finder information, or similar detritus not allowed", but critically, WidgetKit on the device does **not** surface this as an install error. The widget extension launches fine, `installd` accepts the app, and the widget just renders empty (or stays on its placeholder) forever, with no crash log and no obvious error anywhere, because the system quietly fails to produce a usable timeline from a bundle whose own signature doesn't check out under strict validation. If `--deep --strict` only checks the app and not each extension on its own, this exact failure can slip through undetected.
+
+Fix: strip extended attributes before signing and again right before zipping, and close any Finder window on the working folder while you work (Finder keeps re-tagging files it's actively displaying):
+
+```bash
+xattr -cr Payload
+```
+
 ## 8. Repackage and install
 
 ```bash
@@ -183,6 +198,8 @@ Install with **Apple Configurator 2** (free, Mac App Store) by dragging the IPA 
 | App installs and launches, but `Tunnel keychain write failed: -34018` | `keychain-access-groups` in the signed entitlements is the profile's generic `TEAMID.*` wildcard instead of the app's actual group | Replace the wildcard with `TEAMID.group.com.airdash.ios` explicitly, step 3 |
 | Install fails with "Mismatched bundle IDs" | The entitlements' `application-identifier` doesn't match the bundle's actual `CFBundleIdentifier` | Make sure step 4 (if applicable) ran before signing, and re-run `-f` on zsign calls to bypass its cache |
 | `zsign` crashes with `Assertion failed: ... "Unsupported Entitlements DER Type"` | The entitlements file being signed is empty/malformed (commonly because `security cms -D ... > file.plist` silently wrote an error message into the file instead of real content) | Re-run `security cms -D -i profile.mobileprovision -o file.plist` (use `-o`, not `>`) and confirm the file starts with `<?xml` before re-signing |
+| App installs and launches fine, but the widget stays empty indefinitely (no crash log) | `codesign --strict` rejects `com.apple.FinderInfo` extended attributes left on the extension by a Finder window that was open on the working folder; the app signs and installs fine, but the widget's signature fails strict validation and WidgetKit silently produces no content | `xattr -cr Payload` before signing and again before zipping; close any Finder window on the working folder; verify with `codesign --verify --strict` on each extension individually, not just `--deep --strict` on the app |
+| `codesign` reports `resource fork, Finder information, or similar detritus not allowed` even right after `xattr -cr` | A Finder window is still open on the working folder (or a parent of it) and macOS keeps re-tagging files it's actively displaying | Close every Finder window pointing anywhere near the working folder, then retry; `COPYFILE_DISABLE=1` before the signing commands also helps prevent it at the source |
 
 ## Why a single-profile resigner (e.g. a GUI tool that only lets you pick one profile for the whole IPA) can't do this
 
